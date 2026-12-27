@@ -1,0 +1,414 @@
+name: mdmn-ipa
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: Show toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version || true
+          echo "SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK version: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Fetch the live web app
+        run: |
+          set -euo pipefail
+          mkdir -p web
+          for f in index.html manifest.webmanifest sw.js icon-180.png icon-192.png icon-512.png; do
+            curl -fsSL --retry 3 "https://mdmnapp.surge.sh/$f" -o "web/$f"
+          done
+          ls -l web
+
+      - name: Write sources
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          cat > src/main.m <<'MDMN_MAIN_EOF'
+          // mdmn iOS shell - loads the bundled web app from a tiny local HTTP server
+          // so it behaves exactly like the live site (real origin, localStorage, offline).
+          #import <UIKit/UIKit.h>
+          #import <WebKit/WebKit.h>
+          #include <sys/socket.h>
+          #include <netinet/in.h>
+          #include <arpa/inet.h>
+          #include <unistd.h>
+          #include <string.h>
+          #include <errno.h>
+
+          static NSString *MDMMimeType(NSString *ext) {
+              NSString *e = ext.lowercaseString;
+              if (e.length == 0 || [e isEqualToString:@"html"] || [e isEqualToString:@"htm"]) return @"text/html; charset=utf-8";
+              if ([e isEqualToString:@"js"] || [e isEqualToString:@"mjs"]) return @"text/javascript; charset=utf-8";
+              if ([e isEqualToString:@"css"]) return @"text/css; charset=utf-8";
+              if ([e isEqualToString:@"json"]) return @"application/json; charset=utf-8";
+              if ([e isEqualToString:@"webmanifest"]) return @"application/manifest+json; charset=utf-8";
+              if ([e isEqualToString:@"png"]) return @"image/png";
+              if ([e isEqualToString:@"jpg"] || [e isEqualToString:@"jpeg"]) return @"image/jpeg";
+              if ([e isEqualToString:@"svg"]) return @"image/svg+xml";
+              if ([e isEqualToString:@"woff2"]) return @"font/woff2";
+              if ([e isEqualToString:@"woff"]) return @"font/woff";
+              if ([e isEqualToString:@"ttf"]) return @"font/ttf";
+              if ([e isEqualToString:@"ico"]) return @"image/x-icon";
+              return @"application/octet-stream";
+          }
+
+          @interface MDMServer : NSObject
+          @property (nonatomic, assign) int port;
+          - (BOOL)startWithRoot:(NSString *)root;
+          @end
+
+          @interface MDMServer ()
+          - (void)serve:(int)c;
+          - (void)respond:(int)c code:(int)code type:(NSString *)type body:(NSData *)body head:(BOOL)head;
+          - (void)writeAll:(int)fd data:(NSData *)data;
+          @end
+
+          @implementation MDMServer {
+              int _fd;
+              NSString *_root;
+          }
+
+          - (BOOL)startWithRoot:(NSString *)root {
+              _root = [root copy];
+              _fd = -1;
+              int fd = socket(AF_INET, SOCK_STREAM, 0);
+              if (fd < 0) return NO;
+              int one = 1;
+              setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+              struct sockaddr_in addr;
+              memset(&addr, 0, sizeof(addr));
+              addr.sin_family = AF_INET;
+              addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+              addr.sin_port = 0;
+              if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return NO; }
+              socklen_t alen = sizeof(addr);
+              if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) { close(fd); return NO; }
+              if (listen(fd, 32) != 0) { close(fd); return NO; }
+              _fd = fd;
+              _port = (int)ntohs(addr.sin_port);
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                  while (1) {
+                      int c = accept(self->_fd, NULL, NULL);
+                      if (c < 0) {
+                          if (errno == EINTR) continue;
+                          break;
+                      }
+                      @autoreleasepool { [self serve:c]; }
+                      close(c);
+                  }
+              });
+              return YES;
+          }
+
+          - (void)writeAll:(int)fd data:(NSData *)data {
+              const uint8_t *p = (const uint8_t *)data.bytes;
+              size_t left = data.length;
+              while (left > 0) {
+                  ssize_t w = write(fd, p, left);
+                  if (w <= 0) break;
+                  p += w;
+                  left -= (size_t)w;
+              }
+          }
+
+          - (void)respond:(int)c code:(int)code type:(NSString *)type body:(NSData *)body head:(BOOL)head {
+              NSString *status = (code == 200) ? @"OK" : @"Not Found";
+              NSString *hdr = [NSString stringWithFormat:
+                  @"HTTP/1.1 %d %@\r\nContent-Type: %@\r\nContent-Length: %lu\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                  code, status, type, (unsigned long)body.length];
+              NSMutableData *out = [NSMutableData dataWithData:[hdr dataUsingEncoding:NSUTF8StringEncoding]];
+              if (!head) [out appendData:body];
+              [self writeAll:c data:out];
+          }
+
+          - (void)serve:(int)c {
+              char buf[4096];
+              ssize_t n = read(c, buf, sizeof(buf) - 1);
+              if (n <= 0) return;
+              buf[n] = 0;
+              NSString *req = [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+              if (req.length == 0) return;
+              NSString *first = [req componentsSeparatedByString:@"\r\n"].firstObject;
+              NSArray *tok = [first componentsSeparatedByString:@" "];
+              if (tok.count < 2) return;
+              NSString *method = tok[0];
+              BOOL head = [method isEqualToString:@"HEAD"];
+              if (!head && ![method isEqualToString:@"GET"]) {
+                  [self respond:c code:404 type:@"text/plain; charset=utf-8" body:[@"method not allowed" dataUsingEncoding:NSUTF8StringEncoding] head:NO];
+                  return;
+              }
+              NSString *target = tok[1];
+              NSRange q = [target rangeOfString:@"?"];
+              if (q.location != NSNotFound) target = [target substringToIndex:q.location];
+              NSString *decoded = [target stringByRemovingPercentEncoding];
+              if (decoded.length) target = decoded;
+              if (target.length == 0 || [target isEqualToString:@"/"]) target = @"/index.html";
+              if ([target hasPrefix:@"/"]) target = [target substringFromIndex:1];
+              if ([target containsString:@".."]) {
+                  [self respond:c code:404 type:@"text/plain; charset=utf-8" body:[@"not found" dataUsingEncoding:NSUTF8StringEncoding] head:head];
+                  return;
+              }
+              NSString *path = [_root stringByAppendingPathComponent:target];
+              NSData *data = [NSData dataWithContentsOfFile:path];
+              if (!data && path.pathExtension.length == 0) {
+                  path = [_root stringByAppendingPathComponent:@"index.html"];
+                  data = [NSData dataWithContentsOfFile:path];
+              }
+              if (!data) {
+                  [self respond:c code:404 type:@"text/plain; charset=utf-8" body:[@"not found" dataUsingEncoding:NSUTF8StringEncoding] head:head];
+                  return;
+              }
+              [self respond:c code:200 type:MDMMimeType(path.pathExtension) body:data head:head];
+          }
+          @end
+
+          @interface MDMRootViewController : UIViewController <WKNavigationDelegate, WKUIDelegate>
+          @property (nonatomic, strong) WKWebView *webView;
+          @property (nonatomic, assign) int port;
+          @end
+
+          @implementation MDMRootViewController
+
+          - (UIStatusBarStyle)preferredStatusBarStyle { return UIStatusBarStyleLightContent; }
+          - (BOOL)prefersStatusBarHidden { return NO; }
+
+          - (UIColor *)burgundy {
+              return [UIColor colorWithRed:(0x56 / 255.0) green:(0x04 / 255.0) blue:(0x2C / 255.0) alpha:1.0];
+          }
+
+          - (void)viewDidLoad {
+              [super viewDidLoad];
+              self.view.backgroundColor = [self burgundy];
+
+              WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+              cfg.allowsInlineMediaPlayback = YES;
+              cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+              cfg.suppressesIncrementalRendering = NO;
+
+              NSString *cssPath = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"inject.css"];
+              NSString *css = [NSString stringWithContentsOfFile:cssPath encoding:NSUTF8StringEncoding error:NULL];
+              if (css.length > 0) {
+                  NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@[css] options:0 error:NULL];
+                  NSString *json = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+                  NSString *js = [NSString stringWithFormat:
+                      @"(function(){try{var a=%@;var s=document.createElement('style');s.setAttribute('data-mdmn','1');s.appendChild(document.createTextNode(a[0]));(document.head||document.documentElement).appendChild(s);}catch(e){}})();",
+                      json];
+                  WKUserScript *us = [[WKUserScript alloc] initWithSource:js
+                                                           injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                        forMainFrameOnly:YES];
+                  [cfg.userContentController addUserScript:us];
+              }
+
+              WKWebView *wv = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:cfg];
+              wv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              wv.navigationDelegate = self;
+              wv.UIDelegate = self;
+              wv.opaque = YES;
+              wv.backgroundColor = [self burgundy];
+              wv.scrollView.backgroundColor = [self burgundy];
+              wv.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+              wv.allowsBackForwardNavigationGestures = NO;
+              [self.view addSubview:wv];
+              self.webView = wv;
+
+              NSString *urlString = [NSString stringWithFormat:@"http://127.0.0.1:%d/index.html", self.port];
+              [wv loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:urlString]]];
+          }
+
+          - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+              // keep the status bar light on the burgundy band
+              [self setNeedsStatusBarAppearanceUpdate];
+          }
+
+          - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+              [webView reload];
+          }
+
+          - (WKWebView *)webView:(WKWebView *)webView
+              createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+                         forNavigationAction:(WKNavigationAction *)navigationAction
+                              windowFeatures:(WKWindowFeatures *)windowFeatures {
+              if (navigationAction.request.URL) {
+                  [webView loadRequest:navigationAction.request];
+              }
+              return nil;
+          }
+
+          @end
+
+          @interface MDMAppDelegate : UIResponder <UIApplicationDelegate>
+          @property (nonatomic, strong) UIWindow *window;
+          @property (nonatomic, strong) MDMServer *server;
+          @end
+
+          @implementation MDMAppDelegate
+
+          - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+              NSString *www = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"www"];
+              MDMServer *server = [[MDMServer alloc] init];
+              BOOL ok = [server startWithRoot:www];
+              NSLog(@"mdmn: local server %@ on port %d", ok ? @"started" : @"FAILED", server.port);
+              self.server = server;
+
+              self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+              self.window.backgroundColor = [UIColor colorWithRed:(0x56 / 255.0) green:(0x04 / 255.0) blue:(0x2C / 255.0) alpha:1.0];
+              MDMRootViewController *vc = [[MDMRootViewController alloc] init];
+              vc.port = server.port;
+              self.window.rootViewController = vc;
+              [self.window makeKeyAndVisible];
+              return YES;
+          }
+
+          @end
+
+          int main(int argc, char *argv[]) {
+              @autoreleasepool {
+                  return UIApplicationMain(argc, argv, nil, NSStringFromClass([MDMAppDelegate class]));
+              }
+          }
+          MDMN_MAIN_EOF
+          cat > src/Info.plist <<'MDMN_PLIST_EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDevelopmentRegion</key>
+          	<string>ar</string>
+          	<key>CFBundleDisplayName</key>
+          	<string>مدمن</string>
+          	<key>CFBundleExecutable</key>
+          	<string>App</string>
+          	<key>CFBundleIdentifier</key>
+          	<string>com.mdmn.app</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundleName</key>
+          	<string>mdmn</string>
+          	<key>CFBundlePackageType</key>
+          	<string>APPL</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>1.0</string>
+          	<key>CFBundleVersion</key>
+          	<string>1</string>
+          	<key>CFBundleIcons</key>
+          	<dict>
+          		<key>CFBundlePrimaryIcon</key>
+          		<dict>
+          			<key>CFBundleIconFiles</key>
+          			<array>
+          				<string>icon-120</string>
+          				<string>icon-180</string>
+          			</array>
+          		</dict>
+          	</dict>
+          	<key>CFBundleIcons~ipad</key>
+          	<dict>
+          		<key>CFBundlePrimaryIcon</key>
+          		<dict>
+          			<key>CFBundleIconFiles</key>
+          			<array>
+          				<string>icon-120</string>
+          				<string>icon-180</string>
+          			</array>
+          		</dict>
+          	</dict>
+          	<key>LSRequiresIPhoneOS</key>
+          	<true/>
+          	<key>MinimumOSVersion</key>
+          	<string>13.0</string>
+          	<key>NSAppTransportSecurity</key>
+          	<dict>
+          		<key>NSAllowsArbitraryLoads</key>
+          		<true/>
+          		<key>NSAllowsLocalNetworking</key>
+          		<true/>
+          	</dict>
+          	<key>UIDeviceFamily</key>
+          	<array>
+          		<integer>1</integer>
+          	</array>
+          	<key>UILaunchScreen</key>
+          	<dict/>
+          	<key>UIRequiredDeviceCapabilities</key>
+          	<array>
+          		<string>arm64</string>
+          	</array>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array>
+          		<string>UIInterfaceOrientationPortrait</string>
+          	</array>
+          	<key>UIUserInterfaceStyle</key>
+          	<string>Light</string>
+          	<key>UIViewControllerBasedStatusBarAppearance</key>
+          	<true/>
+          </dict>
+          </plist>
+          MDMN_PLIST_EOF
+          cat > src/inject.css <<'MDMN_CSS_EOF'
+          /* mdmn iOS shell: hide the mock device chrome, honour the real notch/home bar */
+          .status, .island, .indicator { display: none !important; }
+          html::before {
+            content: "";
+            position: fixed;
+            top: 0; left: 0; right: 0;
+            height: env(safe-area-inset-top, 0px);
+            background: #56042C;
+            z-index: 99999;
+            pointer-events: none;
+          }
+          .screen {
+            padding-top: calc(10px + env(safe-area-inset-top, 0px)) !important;
+            padding-bottom: calc(var(--nav-space, 89px) + env(safe-area-inset-bottom, 0px)) !important;
+          }
+          .nav {
+            padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+          }
+          MDMN_CSS_EOF
+          wc -l src/main.m src/Info.plist src/inject.css
+
+      - name: Compile and package the ipa
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          rm -rf out
+          mkdir -p out/Payload/App.app
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -mios-version-min=13.0 \
+            -isysroot "$SDK" \
+            -fobjc-arc -O2 -Wall \
+            -framework UIKit -framework WebKit -framework Foundation -framework CoreGraphics \
+            -o out/Payload/App.app/App \
+            src/main.m
+          cp src/Info.plist out/Payload/App.app/Info.plist
+          cp src/inject.css out/Payload/App.app/inject.css
+          cp -R web out/Payload/App.app/www
+          sips -z 120 120 web/icon-512.png --out out/Payload/App.app/icon-120.png >/dev/null
+          cp web/icon-180.png out/Payload/App.app/icon-180.png
+          plutil -lint out/Payload/App.app/Info.plist
+          file out/Payload/App.app/App
+          lipo -info out/Payload/App.app/App
+          otool -l out/Payload/App.app/App | grep -A5 -m1 LC_BUILD_VERSION || true
+          cd out && zip -qry ../mdmn.ipa Payload && cd ..
+          ls -l mdmn.ipa
+          unzip -l mdmn.ipa | head -30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mdmn-ipa
+          path: mdmn.ipa
+          if-no-files-found: error
+
+      - name: Publish the ipa as a release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="ipa-${{ github.run_number }}"
+          gh release create "$TAG" mdmn.ipa --title "mdmn $TAG" --notes "Unsigned ipa built from the live web app (mdmnapp.surge.sh)."
