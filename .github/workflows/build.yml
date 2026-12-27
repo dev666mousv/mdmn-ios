@@ -408,6 +408,7 @@ jobs:
       - name: Publish the ipa as a release asset
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="ipa-${{ github.run_number }}"
